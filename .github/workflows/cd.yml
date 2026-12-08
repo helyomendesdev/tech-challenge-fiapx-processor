@@ -1,0 +1,127 @@
+name: CD
+
+on:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # `secrets` nao existe no `if` de job/step: a checagem vira output deste job.
+  # Sem credenciais o CD fica verde com os jobs de AWS pulados.
+  preflight:
+    name: Preflight (credenciais AWS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      has_aws: ${ steps.check.outputs.has_aws }
+      has_docker: ${ steps.docker.outputs.has_docker }
+    env:
+      AWS_ROLE_ARN: ${ secrets.AWS_ROLE_ARN }
+      AWS_ACCESS_KEY_ID: ${ secrets.AWS_ACCESS_KEY_ID }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verifica credenciais AWS
+        id: check
+        run: |
+          if [ -n "$AWS_ROLE_ARN" ] || [ -n "$AWS_ACCESS_KEY_ID" ]; then
+            echo "has_aws=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_aws=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Sem credenciais AWS::Jobs de AWS serao pulados."
+          fi
+      - name: Verifica Dockerfile
+        id: docker
+        run: |
+          if [ -f Dockerfile ]; then echo "has_docker=true" >> "$GITHUB_OUTPUT"; else echo "has_docker=false" >> "$GITHUB_OUTPUT"; fi
+
+  build-and-push:
+    needs: [preflight]
+    if: needs.preflight.outputs.has_aws == 'true' && needs.preflight.outputs.has_docker == 'true'
+    # OIDC no nivel do job (githubactions:S8233): restrito a quem assume role AWS.
+    permissions:
+      id-token: write
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      image_tag: ${ steps.meta.outputs.version }
+    env:
+      HAS_ROLE: ${ secrets.AWS_ROLE_ARN }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials (OIDC)
+        if: ${ env.HAS_ROLE != '' }
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${ secrets.AWS_ROLE_ARN }
+          aws-region: ${ secrets.AWS_REGION }
+      - name: Configure AWS credentials (static)
+        if: ${ env.HAS_ROLE == '' }
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${ secrets.AWS_ACCESS_KEY_ID }
+          aws-secret-access-key: ${ secrets.AWS_SECRET_ACCESS_KEY }
+          aws-session-token: ${ secrets.AWS_SESSION_TOKEN }
+          aws-region: ${ secrets.AWS_REGION }
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build, tag, and push image to ECR
+        id: meta
+        env:
+          ECR_REGISTRY: ${ steps.login-ecr.outputs.registry }
+          ECR_REPOSITORY: ${ secrets.ECR_REPOSITORY }
+          IMAGE_TAG: ${ github.sha }
+        run: |
+          docker build --platform linux/amd64 -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          echo "version=$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+  deploy-aws:
+    needs: [build-and-push, preflight]
+    if: needs.preflight.outputs.has_aws == 'true' && needs.preflight.outputs.has_docker == 'true'
+    permissions:
+      id-token: write
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HAS_ROLE: ${ secrets.AWS_ROLE_ARN }
+      AWS_REGION: ${ secrets.AWS_REGION }
+      EKS_CLUSTER_NAME: ${ secrets.EKS_CLUSTER_NAME }
+      ECR_REPOSITORY: ${ secrets.ECR_REPOSITORY }
+      IMAGE_TAG: ${ needs.build-and-push.outputs.image_tag }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials (OIDC)
+        if: ${ env.HAS_ROLE != '' }
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${ secrets.AWS_ROLE_ARN }
+          aws-region: ${ secrets.AWS_REGION }
+      - name: Configure AWS credentials (static)
+        if: ${ env.HAS_ROLE == '' }
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${ secrets.AWS_ACCESS_KEY_ID }
+          aws-secret-access-key: ${ secrets.AWS_SECRET_ACCESS_KEY }
+          aws-session-token: ${ secrets.AWS_SESSION_TOKEN }
+          aws-region: ${ secrets.AWS_REGION }
+      - name: Install kubectl
+        run: |
+          curl -LO "https://dl.k8s.io/release/$(curl -Ls https://dl.k8s.io/stable.txt)/bin/linux/amd64/kubectl"
+          chmod +x kubectl && sudo mv kubectl /usr/local/bin/
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name $EKS_CLUSTER_NAME --region $AWS_REGION
+      - name: Apply manifests (placeholder ate o k8s/ entrar)
+        run: |
+          if [ -d k8s ]; then
+            kubectl set image deployment/processor processor=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG -n fiapx-processor || true
+            kubectl apply -f k8s/ -n fiapx-processor
+            kubectl rollout status deployment/processor -n fiapx-processor --timeout=300s
+          else
+            echo "::notice title=Sem k8s/::Manifests entram com a infra (Sophia). Deploy encerrado sem acao."
+          fi
